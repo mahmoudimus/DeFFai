@@ -36,3 +36,36 @@ def call_graph():
     if cg is None:
         raise ValueError("Init.init first")
     return cg
+
+
+# --- orchestration (port of the rest of init.ml) --------------------------- #
+def init(llvm_module):
+    """Lift a parsed llvmlite module into the CaLLi AST and stash it."""
+    from deffai.transform import transform
+    global mm
+    ast = transform.transform_module(llvm_module)
+    mm = ast
+    return ast
+
+
+def transform_prune() -> None:
+    from deffai.transform import transform3
+    global mm
+    mm = transform3.add_prune_node(m())
+
+
+def transform_fla(var: str) -> None:
+    from deffai.transform import transform4
+    global mm
+    mm = transform4.transform_fla(m(), var)
+
+
+def make_llm() -> None:
+    global llm
+    llm = m().function_map
+
+
+def make_call_graph() -> None:
+    # No-op: the FLA analysis is intraprocedural (Icfg.next_intra); the call
+    # graph is unused on this path. See docs/port-notes.md.
+    return None
