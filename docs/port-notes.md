@@ -23,6 +23,24 @@ these in Task 14.
 `Icfg.next_intra`, intraprocedural — `Init.make_call_graph` becomes a no-op),
 plus `wtoAnalyzer`/`weakTopologicalOrder`, `callSiteContext`, `opt`, `ccm_backup`.
 
+## Phase 2 (rebuild) deviations
+
+- **llvmlite.ir bakes operands at construction** — reassigning `instr.operands`
+  is NOT reflected in the emitted text, so the OCaml's clone-then-`set_operand`
+  fix-up can't be reproduced directly. Instead the rebuild emits in
+  **reverse-postorder** (a single dominating reaching-def is built before its
+  use) with planned PHIs **pre-created empty** at their block and `add_incoming`
+  deferred. Same end result (correct SSA), different mechanics.
+- The OCaml `set_use` loops operands `for n = 0 to num_operands` (inclusive —
+  likely an off-by-one) and forces `num_operands=1` for `switch`. The port
+  iterates the actual operands and resolves the dispatcher condition directly.
+- `alloca` element type is parsed from the instruction text (`alloca <ty>`) since
+  LLVM 20 pointers are opaque.
+- The de-flattened output keeps a per-context `switch`/`cond_br` routing to the
+  next contexts' entries (faithful to `set_terms`); it is **semantically**
+  de-flattened (verified by `llvmlite` `verify()` + structural checks), not
+  byte-compared to the OCaml (needs matching LLVM + golden samples).
+
 ## Other deliberate choices
 
 - `Z.t` (zarith) → Python `int` (native arbitrary precision).

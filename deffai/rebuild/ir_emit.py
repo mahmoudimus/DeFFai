@@ -103,6 +103,29 @@ def const_of(op) -> ir.Constant:
     return ir.Constant(to_ir_type(op.type), ir.Undefined)
 
 
+_ALLOCA_TY = re.compile(r"alloca\s+([^,\n]+?)(?:,|$)")
+
+
+def _parse_type_str(s: str) -> ir.Type:
+    s = s.strip()
+    m = re.fullmatch(r"i(\d+)", s)
+    if m:
+        return ir.IntType(int(m.group(1)))
+    if s == "ptr" or s.endswith("*"):
+        return ir.PointerType()
+    if s == "float":
+        return ir.FloatType()
+    if s == "double":
+        return ir.DoubleType()
+    log(f"[ir_emit] _parse_type_str fallback for {s!r}; using i8")
+    return ir.IntType(8)
+
+
+def _parse_alloca_type(text: str) -> ir.Type:
+    m = _ALLOCA_TY.search(text)
+    return _parse_type_str(m.group(1)) if m else ir.IntType(8)
+
+
 # Parse the LLVM predicate out of an `icmp <pred> ...` instruction text.
 _ICMP_PRED = re.compile(r"icmp\s+(?:\w+\s+)*?(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)\b")
 
@@ -184,6 +207,10 @@ def emit_instr(builder, orig, resolve):
         val = _resolve_operand(ops[0], resolve)
         method = getattr(builder, _CAST[opcode])
         return method(val, to_ir_type(orig.type), name=orig.name or "")
+
+    # alloca --------------------------------------------------------------
+    if opcode == "alloca":
+        return builder.alloca(_parse_alloca_type(orig.text), name=orig.name or "")
 
     # load ----------------------------------------------------------------
     if opcode == "load":

@@ -35,8 +35,20 @@ def main(argv) -> int:
             module = L.parse_bitcode(f.read())
 
     dot_path = out + ".ctg.dot"
-    fla_analyzer.analyze(target, k, thr, state_var, module, dot_path=dot_path)
 
+    if out.endswith(".ll"):
+        # Phase 2: emit the rebuilt, de-flattened .ll (runs Phase-1 analysis first).
+        from deffai.rebuild import build
+        ll = build.rebuild(target, k, thr, state_var, module, dot_path=dot_path)
+        with open(out, "w") as f:
+            f.write(ll)
+        sys.stdout.write(ccm.pp_())
+        sys.stdout.write(ctg.pp())
+        print(f"[deffai] de-flattened .ll -> {out} ; CTG dot -> {dot_path}", file=sys.stderr)
+        return 0
+
+    # Phase 1: recover CCM/CTG and export the de-flattened control flow as JSON.
+    fla_analyzer.analyze(target, k, thr, state_var, module, dot_path=dot_path)
     sys.stdout.write(ccm.pp_())
     sys.stdout.write(ctg.pp())
     export.write_json(out)
