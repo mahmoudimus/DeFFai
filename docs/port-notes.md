@@ -15,6 +15,14 @@ interleaved stdout text. The Python port instead returns the full text in the
 If a golden artifact turns out to depend on the exact stdout interleaving, revisit
 these in Task 14.
 
+## Dead code skipped (confirmed unreferenced on the FLA path)
+
+`fla_analyzer.init` only runs `transform_prune` (transform3) and `transform_fla`
+(transform4). These are **not** ported (commented out / unused on the FLA path):
+`transform2` (call splitting), `transform_select`, `callGraph` (the analyzer uses
+`Icfg.next_intra`, intraprocedural — `Init.make_call_graph` becomes a no-op),
+plus `wtoAnalyzer`/`weakTopologicalOrder`, `callSiteContext`, `opt`, `ccm_backup`.
+
 ## Other deliberate choices
 
 - `Z.t` (zarith) → Python `int` (native arbitrary precision).
