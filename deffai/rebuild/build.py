@@ -1,6 +1,6 @@
 """De-flattened function reconstruction. Port of transformer/transformer.ml's
-`transform` (add_block / gen-kill / in-out fixpoint / set_use / collect_condition
-/ set_terms), adapted to llvmlite.ir.
+`transform` (add_block / gen-kill / in-out fixpoint / set_use / set_terms),
+adapted to llvmlite.ir.
 
 Because llvmlite.ir bakes operands at construction (post-hoc operand mutation is
 not rendered), we cannot do the OCaml's clone-then-fix-up. Instead we:
@@ -9,14 +9,18 @@ not rendered), we cannot do the OCaml's clone-then-fix-up. Instead we:
                   clone slots (gen/all_defs) and pred/next edges. No IR emitted.
   2. reaching definitions (gen/kill, in/out fixpoint) over clone-ids.
   3. plan PHIs — for each use whose operand has >1 reaching defs, plan a phi at
-                  find_phi_loc(use) (the nearest >1-pred ancestor).
+                  find_phi_loc(use) (the nearest >=2-pred ancestor).
   4. emit (reverse-postorder so a single dominating def is built before its use;
      planned phis are created empty at block entry first), resolving each operand
-     to its reaching def / local def / phi / new arg / constant.
-  5. fill phi incomings (deferred), then set terminators per sub-CFG + CTG.
+     to its reaching def / same-block def / phi / new arg / constant / global.
+  5. fill phi incomings — one per predecessor of the phi block (the clone in that
+     pred's reaching `out`, or a typed undef) so the phi is always verifier-valid.
+  6. set terminators per sub-CFG out-degree + CTG, using each dispatcher block's
+     own original switch condition.
 
 Identity: original instructions are keyed by a stable id (rebuild.origfn);
-operands resolve by SSA name. clone-id = (ctxt, bb, orig_id).
+operands resolve by SSA name. clone-id = (ctxt, bb, orig_id). Context sets from
+the CTG are sorted by a stable key so output is deterministic.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import llvmlite.ir as ir
 
 from deffai.fla import ccm, ctg, flactxt
 from deffai.fla import fla_analyzer
+from deffai.fla.flactxt import Cond
 from deffai.ir import cfg as cfg_mod
 from deffai.rebuild import ir_emit, origfn, state
 
@@ -42,8 +47,10 @@ _TERMINATORS = {"br", "ret", "switch", "unreachable", "indirectbr", "resume"}
 
 # module-level handles set by rebuild()
 _orig: origfn.OrigFn = None          # the original function index
+_id_to_def: dict = {}                # orig instruction id -> OrigInstr
 _arg_by_name: dict = {}              # orig arg SSA name -> new ir.Argument
-_phi_defs: dict = {}                 # (ploc, orig_id) -> frozenset[clone_id]
+_global_cache: dict = {}             # global name -> ir.GlobalVariable (external decl)
+_phi_needed: set = set()             # {(ploc, orig_id)} phis to materialize
 _phi_value: dict = {}                # (ploc, orig_id) -> ir.PhiInstr
 
 
@@ -53,6 +60,20 @@ def _ctxt_str(ctxt) -> str:
 
 def _entry_of(ctxt) -> str:
     return cfg_mod.entry(ccm.ccm_[ctxt])
+
+
+def _ctxt_sort_key(ctxt):
+    """Stable, deterministic ordering key for a context (independent of set hash
+    order and of flactxt.pp's label state)."""
+    out = []
+    for frame in ctxt.frames:
+        out.append(tuple((k, elt.s if isinstance(elt, Cond) else "empty")
+                         for k, elt in frame))
+    return tuple(out)
+
+
+def _sorted_ctxts(ctxts):
+    return sorted(ctxts, key=_ctxt_sort_key)
 
 
 # --------------------------------------------------------------------------- #
@@ -83,7 +104,7 @@ def add_block(ctxt, bb_name: str) -> None:
         succ_ctxts = ctg.find_opt(ctxt)
         if succ_ctxts is None:
             raise ValueError(f"add_block: no CTG entry for context {ctxt!r}")
-        for ctxt2 in succ_ctxts:
+        for ctxt2 in _sorted_ctxts(succ_ctxts):
             entry2 = _entry_of(ctxt2)
             state.next_[(ctxt, bb_name)].add((ctxt2, entry2))
             state.pred.setdefault((ctxt2, entry2), set()).add((ctxt, bb_name))
@@ -156,10 +177,10 @@ def plan_phis() -> None:
                 d = _orig.def_by_name.get(key)
                 if d is None or d.id in local:
                     continue
-                defs = _reaching_defs((ctxt, bb_name), d.id)
-                if len(defs) > 1:
+                if len(_reaching_defs((ctxt, bb_name), d.id)) > 1:
                     ploc = find_phi_loc((ctxt, bb_name))
-                    _phi_defs[(ploc, d.id)] = frozenset(defs)
+                    if len(state.pred.get(ploc, set())) >= 2:
+                        _phi_needed.add((ploc, d.id))
             if oi.opcode in _DEF_OPCODES and oi.name:
                 local.add(oi.id)
 
@@ -170,127 +191,97 @@ def plan_phis() -> None:
 def _rpo() -> list:
     order = []
     seen = set()
-    empty = flactxt.empty()
-    start = (empty, _entry_of(empty))
+    start = (flactxt.empty(), _entry_of(flactxt.empty()))
 
     def dfs(n):
         seen.add(n)
-        for s in state.next_.get(n, set()):
+        for s in sorted(state.next_.get(n, set()),
+                        key=lambda x: (_ctxt_sort_key(x[0]), x[1])):
             if s not in seen:
                 dfs(s)
         order.append(n)
 
     dfs(start)
-    # also cover any nodes unreachable from start (defensive)
-    for n in state.bbname:
+    for n in state.bbname:                  # defensive: cover unreachable nodes
         if n not in seen:
             dfs(n)
     order.reverse()
     return order
 
 
-def _resolve(node, local: dict = None):
+def _declare_global(name: str):
+    gv = _global_cache.get(name)
+    if gv is None:
+        gv = ir.GlobalVariable(state.module, ir.IntType(8), name)
+        gv.linkage = "external"
+        _global_cache[name] = gv
+    return gv
+
+
+def _resolve(node):
     ctxt, bb_name = node
 
     def resolve(op):
         tag, key = origfn.classify_operand(op)
         if tag == "arg":
             return _arg_by_name.get(key, ir.Constant(ir_emit.to_ir_type(op.type), ir.Undefined))
+        if tag == "global":
+            return _declare_global(key)
         if tag == "instr":
             d = _orig.def_by_name.get(key)
             if d is not None:
-                # same-block clone (a def emitted earlier here, or a phi at this block)
                 same = (ctxt, bb_name, d.id)
-                if same in state.newI:
+                if same in state.newI:                       # same-block def / phi here
                     return state.newI[same]
-                # a phi at the nearest >1-pred ancestor
-                ploc = find_phi_loc(node)
+                ploc = find_phi_loc(node)                     # phi at nearest merge
                 if (ploc, d.id) in _phi_value:
                     return _phi_value[(ploc, d.id)]
-                # a single reaching def
-                defs = _reaching_defs(node, d.id)
+                defs = _reaching_defs(node, d.id)             # single dominating def
                 if len(defs) == 1:
                     only = next(iter(defs))
                     if only in state.newI:
                         return state.newI[only]
-        # global / unresolved -> typed undef (does not corrupt; logged once)
         return ir.Constant(ir_emit.to_ir_type(op.type), ir.Undefined)
 
     return resolve
 
 
 def emit() -> None:
-    order = _rpo()
-    for node in order:
+    for node in _rpo():
         ctxt, bb_name = node
-        new_bb = state.bbname[node]
-        builder = ir.IRBuilder(new_bb)
+        builder = ir.IRBuilder(state.bbname[node])
 
-        # create planned phis at block entry first
-        for (ploc, orig_id) in _phi_defs:
+        # planned phis first, so they are values available to this block's instrs
+        for (ploc, orig_id) in _phi_needed:
             if ploc == node and (ploc, orig_id) not in _phi_value:
-                d = next(d for d in _orig.def_by_name.values() if d.id == orig_id)
+                d = _id_to_def[orig_id]
                 phi = builder.phi(ir_emit.to_ir_type(d.type))
                 _phi_value[(ploc, orig_id)] = phi
-                # a phi at `node` is itself a def reaching uses here
                 state.newI[(ctxt, bb_name, orig_id)] = phi
 
         resolve = _resolve(node)
-        orig_bb = _orig.blocks_by_loc[bb_name]
-        for oi in orig_bb.instrs:
+        for oi in _orig.blocks_by_loc[bb_name].instrs:
             if oi.opcode in _TERMINATORS:
                 continue
             val = ir_emit.emit_instr(builder, oi, resolve)
-            clone_id = (ctxt, bb_name, oi.id)
             if oi.opcode in _DEF_OPCODES and val is not None:
-                state.newI[clone_id] = val
+                state.newI[(ctxt, bb_name, oi.id)] = val
 
 
 def fill_phis() -> None:
     for (ploc, orig_id), phi in _phi_value.items():
-        defs = _phi_defs.get((ploc, orig_id), frozenset())
-        preds = state.pred.get(ploc, set())
-        for clone_id in defs:
-            if clone_id not in state.newI:
-                continue
-            # find the pred whose `out` contains this def
-            for p in preds:
-                if clone_id in state.out.get(p, set()):
-                    phi.add_incoming(state.newI[clone_id], state.bbname[p])
-                    break
+        preds = sorted(state.pred.get(ploc, set()),
+                       key=lambda x: (_ctxt_sort_key(x[0]), x[1]))
+        clones = state.all_defs.get(orig_id, set())
+        for p in preds:                       # exactly one incoming per predecessor
+            cand = [c for c in clones if c in state.out.get(p, set()) and c in state.newI]
+            value = state.newI[cand[0]] if cand else ir.Constant(phi.type, ir.Undefined)
+            phi.add_incoming(value, state.bbname[p])
 
 
 # --------------------------------------------------------------------------- #
-# 5. collect_condition + set_terms
+# 5. set_terms — rewire terminators
 # --------------------------------------------------------------------------- #
-def collect_condition() -> None:
-    state.visit.clear()
-
-    def go(ctxt):
-        state.visit.add(ctxt)
-        exit_bb = _exit_bb_name(ctxt)
-        term = _orig.blocks_by_loc[exit_bb].terminator
-        if term is not None and term.opcode in ("switch", "br") and len(term.operands) >= 2:
-            # conditional br has 3 operands; unconditional has 1
-            if term.opcode == "switch" or len(term.operands) == 3:
-                state.condition[ctxt] = term
-        for c2 in (ctg.find_opt(ctxt) or set()):
-            if c2 not in state.visit:
-                go(c2)
-
-    go(flactxt.empty())
-
-
-def _exit_bb_name(ctxt) -> str:
-    """The sub-CFG block of `ctxt` with no successors (where the dispatcher sits)."""
-    subcfg = ccm.ccm_[ctxt]
-    exit_name = cfg_mod.entry(subcfg)
-    for b in subcfg:
-        if subcfg[b] == []:
-            exit_name = b
-    return exit_name
-
-
 def set_terms() -> None:
     state.visit.clear()
 
@@ -301,20 +292,19 @@ def set_terms() -> None:
             node = (ctxt, bb_name)
             if node not in state.bbname:
                 continue
-            new_bb = state.bbname[node]
-            builder = ir.IRBuilder(new_bb)
+            builder = ir.IRBuilder(state.bbname[node])
             orig_term = _orig.blocks_by_loc[bb_name].terminator
             if len(succs) == 0:
                 _set_leaf_terminator(builder, ctxt, bb_name, orig_term)
             elif len(succs) == 1:
                 builder.branch(state.bbname[(ctxt, succs[0])])
             elif len(succs) == 2:
-                cond = _resolve((ctxt, bb_name), {})(orig_term.operands[0])
+                cond = _resolve((ctxt, bb_name))(orig_term.operands[0])
                 builder.cbranch(cond, state.bbname[(ctxt, succs[0])],
                                 state.bbname[(ctxt, succs[1])])
             else:
                 raise ValueError("set_terms: >2 sub-cfg successors")
-        for c2 in (ctg.find_opt(ctxt) or set()):
+        for c2 in _sorted_ctxts(ctg.find_opt(ctxt) or set()):
             if c2 not in state.visit:
                 go(c2)
 
@@ -323,26 +313,27 @@ def set_terms() -> None:
 
 def _set_leaf_terminator(builder, ctxt, bb_name, orig_term) -> None:
     if orig_term is None or orig_term.opcode == "ret":
-        # reproduce the return
         if orig_term is not None and orig_term.operands:
-            builder.ret(_resolve((ctxt, bb_name), {})(orig_term.operands[0]))
+            builder.ret(_resolve((ctxt, bb_name))(orig_term.operands[0]))
         else:
             builder.ret_void()
         return
     if orig_term.opcode != "switch":
-        # br/unreachable leaf with no sub-cfg succ and not a dispatcher
         builder.unreachable()
         return
-    next_ctxts = list(ctg.find_opt(ctxt) or set())
+
+    next_ctxts = _sorted_ctxts(ctg.find_opt(ctxt) or set())
     n = len(next_ctxts)
     if n == 0:
         builder.unreachable()
         return
     if n == 1:
-        builder.branch(state.bbname[(next_ctxts[0], _entry_of(next_ctxts[0]))])
+        c0 = next_ctxts[0]
+        builder.branch(state.bbname[(c0, _entry_of(c0))])
         return
-    cond_term = state.condition.get(ctxt)
-    cond_v = _resolve((ctxt, bb_name), {})(cond_term.operands[0]) if cond_term else None
+
+    # condition = this dispatcher block's own switch variable
+    cond_v = _resolve((ctxt, bb_name))(orig_term.operands[0])
     if n == 2:
         c0, c1 = next_ctxts[0], next_ctxts[1]
         case_val = ir.Constant(cond_v.type, flactxt.get_value(c0))
@@ -351,11 +342,12 @@ def _set_leaf_terminator(builder, ctxt, bb_name, orig_term) -> None:
                         state.bbname[(c0, _entry_of(c0))],
                         state.bbname[(c1, _entry_of(c1))])
         return
-    # n > 2 -> switch
+    # n > 2 -> switch (default = the is_default context, else the first)
     default_c = next((c for c in next_ctxts if flactxt.is_default(c)), next_ctxts[0])
-    cases = [c for c in next_ctxts if c is not default_c]
     sw = builder.switch(cond_v, state.bbname[(default_c, _entry_of(default_c))])
-    for c in cases:
+    for c in next_ctxts:
+        if c is default_c:
+            continue
         sw.add_case(ir.Constant(cond_v.type, flactxt.get_value(c)),
                     state.bbname[(c, _entry_of(c))])
 
@@ -366,21 +358,23 @@ def _set_leaf_terminator(builder, ctxt, bb_name, orig_term) -> None:
 def rebuild(target_name: str, k: int, loop_threshold: int, state_var: str,
             llvm_module, dot_path: str = "ctg.dot") -> str:
     """Run Phase-1 analysis then rebuild the de-flattened function; return .ll text."""
-    global _orig, _arg_by_name, _phi_defs, _phi_value
+    global _orig, _id_to_def, _arg_by_name, _global_cache, _phi_needed, _phi_value
 
-    # Phase 1: recover CCM/CTG (also resets fla/analyzer state).
     fla_analyzer.analyze(target_name, k, loop_threshold, state_var, llvm_module,
                          dot_path=dot_path)
 
-    # locate the original target function in the parsed module
     func_ref = _find_function(llvm_module, target_name)
     _orig = origfn.read_function(func_ref)
+    _id_to_def = {}
+    for blk in _orig.blocks_by_loc.values():
+        for oi in blk.instrs:
+            _id_to_def[oi.id] = oi
 
     state.reset()
-    _phi_defs = {}
+    _phi_needed = set()
     _phi_value = {}
+    _global_cache = {}
 
-    # build the new module + function with the original signature
     mod = ir.Module(name="deflattened")
     arg_types = [ir_emit.to_ir_type(a.type) for a in _orig.args]
     fnty = ir.FunctionType(ir_emit.to_ir_type(_orig.return_type), arg_types)
@@ -392,27 +386,21 @@ def rebuild(target_name: str, k: int, loop_threshold: int, state_var: str,
     empty = flactxt.empty()
     entry = _entry_of(empty)
 
-    state.visit2.clear()
     add_block(empty, entry)
     make_gen_kill()
     make_in_out_fixpoint()
     plan_phis()
     emit()
     fill_phis()
-    collect_condition()
     set_terms()
 
     text = str(mod)
-    # verify the result parses and verifies
     import llvmlite.binding as llvm
-    parsed = llvm.parse_assembly(text)
-    parsed.verify()
+    llvm.parse_assembly(text).verify()       # raises if invalid
     return text
 
 
 def _find_function(llvm_module, target_name: str):
-    # Module.find used prefix matching on the (signature-bearing) CaLLi name; the
-    # raw llvmlite function name is the bare symbol, so match by prefix on .name.
     last = None
     for f in llvm_module.functions:
         if f.name.startswith(target_name):
