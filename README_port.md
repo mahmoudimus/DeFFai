@@ -35,7 +35,11 @@ pytest
 
 `llvmlite`'s bundled LLVM major version MUST match the LLVM used to produce the
 input `.bc` and to build the OCaml reference (for golden-output comparison).
-Recorded once the lifter lands (Task 10): _TBD — fill in `llvm_version_info`_.
+Recorded: **llvmlite 0.47.0 / LLVM 20.1.8** (opaque pointers — a pointer type
+prints as `ptr`). The OCaml reference was built against an older LLVM with typed
+pointers (`i8*`); for byte-exact golden comparison, regenerate the OCaml `.bc`
+inputs and outputs with LLVM 20, or accept that pointer *element* types differ
+(they don't affect the analysis — `Type.get_bitwidth(Pointer) == 8`).
 
 ## Golden-output validation
 
