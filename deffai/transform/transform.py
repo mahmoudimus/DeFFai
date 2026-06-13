@@ -50,8 +50,10 @@ _ICMP_PRED = re.compile(r"icmp\s+(?:\w+\s+)*?(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|
 
 
 def _bbname(block_or_op) -> str:
-    n = block_or_op.name
-    return n if n else "entry"
+    # Parse the label from the printed text (faithful to OCaml get_bbname): handles
+    # NAMED blocks ("entry:", "dispatch:") AND unnamed/numbered -O0 blocks ("8:",
+    # "10:") consistently, where llvmlite's `.name` is "" and would collide.
+    return util.get_bbname(L.value_text(block_or_op))
 
 
 def transform_cond(instr) -> Cond:

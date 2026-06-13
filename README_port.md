@@ -26,10 +26,13 @@ pytest
 
 ## Scope
 
-- **Phase 1 (this plan):** lift LLVM → IR, AST passes, abstract-interpretation
-  fixpoint, recover CCM (context-call map) / CTG (context-transition graph) and
-  export the de-flattened control flow (dot/JSON).
-- **Phase 2 (separate plan):** SSA reconstruction + emit the de-flattened `.ll`.
+- **Phase 1:** lift LLVM → IR, AST passes, abstract-interpretation fixpoint,
+  recover CCM (context-call map) / CTG (context-transition graph) and export the
+  de-flattened control flow (dot/JSON). `python -m deffai in.bc f K T out.json ''`
+- **Phase 2:** reconstruct the de-flattened function with `llvmlite.ir` and emit a
+  verified `.ll` (DeFFai's actual product). `python -m deffai in.bc f K T out.ll ''`
+  — when `<out>` ends in `.ll` the CLI runs the rebuild and writes the
+  de-flattened, `verify()`-checked module.
 
 ## LLVM version
 
