@@ -17,6 +17,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from deffai.util import util
+
+
+def value_name(v) -> str:
+    """Stable SSA identifier from the printed text. Works for unnamed/numbered
+    -O0 values (llvmlite `.name` is "" for them): an instruction prints
+    "%N = ..." and its operand uses print the same defining text, so both yield
+    "%N"; arguments print "i32 %0" consistently as def and as use."""
+    return util.get_name(str(v))
+
+
+def block_loc(v) -> str:
+    """Block label from the printed text (matches transform._bbname): 'entry' for
+    the unnamed entry, '8'/'13'/... for numbered blocks, names otherwise."""
+    return util.get_bbname(str(v))
+
 
 @dataclass
 class OrigInstr:
@@ -46,9 +62,7 @@ class OrigFn:
 
 
 def _block_loc(block) -> str:
-    """Block name, treating the unnamed entry block as 'entry' (see transform.py)."""
-    n = block.name
-    return n if n else "entry"
+    return block_loc(block)
 
 
 def _return_type(func_ref):
@@ -79,13 +93,17 @@ def read_function(func_ref) -> OrigFn:
     for block in func_ref.blocks:
         instrs: list = []
         for lli in block.instructions:
+            text = str(lli)
+            # a value-producing instruction prints "%name = ..."; parse that name
+            # from text (llvmlite `.name` is "" for unnamed/numbered -O0 results).
+            name = value_name(lli) if "=" in text else ""
             oi = OrigInstr(
                 id=counter,
                 opcode=lli.opcode,
-                name=lli.name,
+                name=name,
                 type=lli.type,
                 operands=list(lli.operands),
-                text=str(lli),
+                text=text,
                 raw=lli,
             )
             counter += 1
@@ -115,11 +133,11 @@ def classify_operand(op) -> tuple:
     """
     kind = op.value_kind.name
     if kind == "instruction":
-        return ("instr", op.name)
+        return ("instr", value_name(op))
     if kind == "argument":
-        return ("arg", op.name)
+        return ("arg", value_name(op))
     if kind == "basic_block":
-        return ("block", op.name)
+        return ("block", block_loc(op))
     if kind == "global_variable":
-        return ("global", op.name)
+        return ("global", value_name(op))
     return ("const", op)

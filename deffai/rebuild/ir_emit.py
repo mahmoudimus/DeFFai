@@ -182,13 +182,14 @@ def emit_instr(builder, orig, resolve):
     """
     opcode = orig.opcode
     ops = list(orig.operands)
+    nm = (orig.name or "").lstrip("%")   # emitted name is cosmetic; drop the '%' key prefix
 
     # Binary integer ops --------------------------------------------------
     if opcode in _BINOP:
         lhs = _resolve_operand(ops[0], resolve)
         rhs = _resolve_operand(ops[1], resolve)
         method = getattr(builder, _BINOP[opcode])
-        return method(lhs, rhs, name=orig.name or "")
+        return method(lhs, rhs, name=nm)
 
     # icmp ----------------------------------------------------------------
     if opcode == "icmp":
@@ -200,25 +201,25 @@ def emit_instr(builder, orig, resolve):
         lhs = _resolve_operand(ops[0], resolve)
         rhs = _resolve_operand(ops[1], resolve)
         cmp = builder.icmp_signed if signed else builder.icmp_unsigned
-        return cmp(cmpstr, lhs, rhs, name=orig.name or "")
+        return cmp(cmpstr, lhs, rhs, name=nm)
 
     # casts ---------------------------------------------------------------
     if opcode in _CAST:
         val = _resolve_operand(ops[0], resolve)
         method = getattr(builder, _CAST[opcode])
-        return method(val, to_ir_type(orig.type), name=orig.name or "")
+        return method(val, to_ir_type(orig.type), name=nm)
 
     # alloca --------------------------------------------------------------
     if opcode == "alloca":
-        return builder.alloca(_parse_alloca_type(orig.text), name=orig.name or "")
+        return builder.alloca(_parse_alloca_type(orig.text), name=nm)
 
     # load ----------------------------------------------------------------
     if opcode == "load":
         ptr = _resolve_operand(ops[0], resolve)
         try:
-            return builder.load(ptr, name=orig.name or "", typ=to_ir_type(orig.type))
+            return builder.load(ptr, name=nm, typ=to_ir_type(orig.type))
         except TypeError:  # older signature without `typ=`
-            return builder.load(ptr, name=orig.name or "")
+            return builder.load(ptr, name=nm)
 
     # store ---------------------------------------------------------------
     if opcode == "store":
@@ -231,22 +232,22 @@ def emit_instr(builder, orig, resolve):
         ptr = _resolve_operand(ops[0], resolve)
         indices = [_resolve_operand(o, resolve) for o in ops[1:]]
         try:
-            return builder.gep(ptr, indices, name=orig.name or "",
+            return builder.gep(ptr, indices, name=nm,
                                source_etype=to_ir_type(orig.type))
         except TypeError:  # older signature without `source_etype=`
-            return builder.gep(ptr, indices, name=orig.name or "")
+            return builder.gep(ptr, indices, name=nm)
 
     # select --------------------------------------------------------------
     if opcode == "select":
         cond = _resolve_operand(ops[0], resolve)
         lhs = _resolve_operand(ops[1], resolve)
         rhs = _resolve_operand(ops[2], resolve)
-        return builder.select(cond, lhs, rhs, name=orig.name or "")
+        return builder.select(cond, lhs, rhs, name=nm)
 
     # phi -----------------------------------------------------------------
     if opcode == "phi":
         # Incomings are wired up later (add_incoming) by the caller.
-        return builder.phi(to_ir_type(orig.type), name=orig.name or "")
+        return builder.phi(to_ir_type(orig.type), name=nm)
 
     # call ----------------------------------------------------------------
     if opcode == "call":

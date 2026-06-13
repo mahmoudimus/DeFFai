@@ -41,8 +41,9 @@ def test_entry_terminator_is_switch():
 
 def test_def_by_name_resolves_load():
     fn = _read()
-    assert fn.def_by_name["sv"].opcode == "load"
-    assert fn.def_by_name["p"].opcode == "alloca"
+    # keys are text-parsed SSA names (with '%'), so numbered -O0 values work too
+    assert fn.def_by_name["%sv"].opcode == "load"
+    assert fn.def_by_name["%p"].opcode == "alloca"
     # store has no result name -> not indexed
     assert "" not in fn.def_by_name
 
@@ -65,7 +66,7 @@ def test_classify_switch_cond_is_instr():
     fn = _read()
     switch = fn.blocks_by_loc["entry"].terminator
     # switch operands = [cond, default_block, val1, dest1, ...]
-    assert classify_operand(switch.operands[0]) == ("instr", "sv")
+    assert classify_operand(switch.operands[0]) == ("instr", "%sv")
 
 
 def test_classify_block_operand():
@@ -89,5 +90,5 @@ def test_classify_arg_operand():
     fn = _read()
     store = fn.blocks_by_loc["entry"].instrs[1]
     assert store.opcode == "store"
-    # store operands = [value, ptr]; value is the argument %a
-    assert classify_operand(store.operands[0]) == ("arg", "a")
+    # store operands = [value, ptr]; value is the argument %a (text-parsed key)
+    assert classify_operand(store.operands[0]) == ("arg", "i32%a")

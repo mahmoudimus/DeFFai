@@ -41,6 +41,32 @@ plus `wtoAnalyzer`/`weakTopologicalOrder`, `callSiteContext`, `opt`, `ccm_backup
   de-flattened (verified by `llvmlite` `verify()` + structural checks), not
   byte-compared to the OCaml (needs matching LLVM + golden samples).
 
+## Unnamed/numbered blocks & values (clang -O0) — bug fix
+
+Real `clang -O0` IR uses **unnamed, numbered** blocks (`8:`, `13:`) and SSA
+values (`%9`, `%12`), and llvmlite reports `.name == ""` for ALL of them. The
+initial lifter (`transform._bbname`) and `rebuild/origfn` keyed identity on
+`.name`, so every numbered block collapsed to `"entry"` and every value to `""`
+— the lift produced a 2-block function and the rebuild crashed. Fixed by
+identifying blocks/values from their **printed text** (the OCaml's original
+`get_bbname`/`get_name` approach): a block label (`"entry"` for the unnamed
+entry, `"8"`/`"13"` for numbered), and an SSA result name (`"%9"`) that matches
+between a def and its operand uses. Regression test: `tests/rebuild/test_unnamed_blocks.py`.
+(Earlier hand-written samples used *named* blocks, which hid this.)
+
+## Nested / multi-dispatcher functions need k >= nesting depth
+
+For functions with **nested dispatchers** (multiple state variables), the CTG is
+over-approximate at low `k` — the context only remembers the last `k` switch
+values, so at `k=1` it cannot tell an outer dispatcher's cases (0/1/2) from an
+inner one's (0/1/2), and the rebuilt dispatcher `switch` gets duplicate case
+values. The rebuild now raises a clear error in that case ("increase k").
+`k >= dispatcher nesting depth` produces valid, verified output (validated on
+`nested_dispatchers.x86_64.{bc,ll}`: `nested_simple`/`nested_parallel`/
+`nested_shared_blocks` at k=2, `nested_deep` (3 levels) at k=2). This matches the
+intent of DeFFai's k-switch context sensitivity. (The single-dispatcher OLLVM
+shape works at k=1.)
+
 ## Other deliberate choices
 
 - `Z.t` (zarith) → Python `int` (native arbitrary precision).

@@ -344,12 +344,17 @@ def _set_leaf_terminator(builder, ctxt, bb_name, orig_term) -> None:
         return
     # n > 2 -> switch (default = the is_default context, else the first)
     default_c = next((c for c in next_ctxts if flactxt.is_default(c)), next_ctxts[0])
+    case_ctxts = [c for c in next_ctxts if c is not default_c]
+    vals = [flactxt.get_value(c) for c in case_ctxts]
+    if len(set(vals)) != len(vals):
+        raise ValueError(
+            f"rebuild: dispatcher produced duplicate switch case values {sorted(vals)} "
+            f"— the CTG is over-approximate at k={flactxt.size} (it cannot tell nested "
+            f"dispatchers apart). Retry with a larger k (k >= dispatcher nesting depth)."
+        )
     sw = builder.switch(cond_v, state.bbname[(default_c, _entry_of(default_c))])
-    for c in next_ctxts:
-        if c is default_c:
-            continue
-        sw.add_case(ir.Constant(cond_v.type, flactxt.get_value(c)),
-                    state.bbname[(c, _entry_of(c))])
+    for c, v in zip(case_ctxts, vals):
+        sw.add_case(ir.Constant(cond_v.type, v), state.bbname[(c, _entry_of(c))])
 
 
 # --------------------------------------------------------------------------- #
@@ -379,7 +384,7 @@ def rebuild(target_name: str, k: int, loop_threshold: int, state_var: str,
     arg_types = [ir_emit.to_ir_type(a.type) for a in _orig.args]
     fnty = ir.FunctionType(ir_emit.to_ir_type(_orig.return_type), arg_types)
     fn = ir.Function(mod, fnty, name=_orig.name)
-    _arg_by_name = {a.name: fn.args[i] for i, a in enumerate(_orig.args)}
+    _arg_by_name = {origfn.value_name(a): fn.args[i] for i, a in enumerate(_orig.args)}
     state.module = mod
     state.function = fn
 
