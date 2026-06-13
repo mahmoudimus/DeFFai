@@ -1,0 +1,20 @@
+[project]
+name = "deffai"
+version = "0.0.1"
+description = "Python port of the DeFFai CFF deobfuscator (abstract interpretation over LLVM IR)"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+llvm = ["llvmlite"]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["deffai*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
